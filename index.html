@@ -724,7 +724,7 @@
             });
         }
 
-        // ตรวจสอบแยกหมวด: หากหมวดไหนกาเต็มครบทุกช่องในรอบปัจจุบัน ให้ขยับขึ้นรอบใหม่ทันที
+        // ตรวจสอบแยกหมวด: หากไม่มีช่องสีขาวให้กดกาได้อีกแล้วในรอบปัจจุบัน ให้ตัดขึ้นรอบใหม่ทันที
         function autoAdvanceFullSections() {
             const sections = [
                 { key: 'male-normal', total: normalPattern.length },   // 80 ช่อง
@@ -737,18 +737,27 @@
 
             sections.forEach(sec => {
                 let checkCycle = sectionCycles[sec.key] || 1;
+                const isVent = sec.key.includes('vent');
+                const prefix = sec.key.startsWith('male') ? 'อช' : 'อญ';
 
                 while (true) {
-                    let filledCount = 0;
+                    let blockedOrFilledCount = 0;
+
                     for (let i = 0; i < sec.total; i++) {
                         const slotId = `${sec.key}-${i}-c${checkCycle}`;
-                        // นับทั้งคิวจริงและช่อง SKIPPED ที่อยู่ใน boardRecords
-                        if (boardRecords[slotId]) {
-                            filledCount++;
+                        const wardName = `${prefix}.${ventPattern[i]}`;
+
+                        // นับรวม: 1. ช่องที่กาคิวจริง / SKIPPED แล้ว  2. ช่อง Vent ที่วอร์ดเต็มในเวรนี้ (กดไม่ได้)
+                        const isFilled = !!boardRecords[slotId];
+                        const isFullInCurrentShift = isVent && isWardVentFull(sec.key, wardName);
+
+                        if (isFilled || isFullInCurrentShift) {
+                            blockedOrFilledCount++;
                         }
                     }
 
-                    if (filledCount >= sec.total) {
+                    // หากไม่มีช่องว่างสีขาวเหลือให้กดได้เลยในรอบนี้ -> ตัดขึ้นรอบใหม่ทันที
+                    if (blockedOrFilledCount >= sec.total) {
                         checkCycle++;
                         hasChanged = true;
                     } else {
@@ -959,24 +968,32 @@
                 const ventSections = ['male-vent', 'female-vent'];
 
                 for (const secKey of ventSections) {
-                    const curCycle = sectionCycles[secKey] || 1;
+                    const currentActiveCycle = sectionCycles[secKey] || 1;
                     const prefix = secKey.startsWith('male') ? 'อช' : 'อญ';
 
-                    // หาตำแหน่งคิวล่าสุด (ไม่นับช่อง SKIPPED)
-                    let maxFilledIndex = -1;
-                    ventPattern.forEach((_, idx) => {
-                        const rec = boardRecords[`${secKey}-${idx}-c${curCycle}`];
-                        if (rec && rec.masked_hn !== 'SKIPPED') {
-                            maxFilledIndex = idx;
-                        }
-                    });
+                    // ไล่เช็กตั้งแต่รอบที่ 1 จนถึงรอบปัจจุบัน (เผื่อรอบก่อนหน้าถูกตัดขึ้นรอบใหม่เพราะช่องท้ายเต็ม)
+                    for (let c = 1; c <= currentActiveCycle; c++) {
+                        // ถ้ารอบ c น้อยกว่ารอบปัจจุบัน แปลว่ารอบนั้นถูกปิด/ตัดรอบไปแล้ว -> ล็อกช่องว่างที่เต็มทุกช่องในรอบนั้น (ถึง index 47)
+                        // ถ้ารอบ c คือรอบปัจจุบัน -> ล็อกเฉพาะช่องที่เต็มและอยู่ก่อนหน้าคิวล่าสุด (idx < maxFilledIndex)
+                        let limitIndex = -1;
 
-                    // ไล่เช็กช่องว่างก่อนหน้าคิวล่าสุด: ถ้าเต็มอยู่ -> บันทึก SKIPPED ลงชีต
-                    for (let idx = 0; idx < maxFilledIndex; idx++) {
-                        const slotId = `${secKey}-${idx}-c${curCycle}`;
-                        const wardName = `${prefix}.${ventPattern[idx]}`;
-                        if (!boardRecords[slotId] && isWardVentFull(secKey, wardName)) {
-                            await recordSkippedSlotToSheet(slotId, secKey, curCycle, wardName, shiftDateLabel);
+                        if (c < currentActiveCycle) {
+                            limitIndex = ventPattern.length; // ตรวจครบทั้ง 48 ช่องของรอบที่ปิดไปแล้ว
+                        } else {
+                            ventPattern.forEach((_, idx) => {
+                                const rec = boardRecords[`${secKey}-${idx}-c${c}`];
+                                if (rec && rec.masked_hn !== 'SKIPPED') {
+                                    limitIndex = idx;
+                                }
+                            });
+                        }
+
+                        for (let idx = 0; idx < limitIndex; idx++) {
+                            const slotId = `${secKey}-${idx}-c${c}`;
+                            const wardName = `${prefix}.${ventPattern[idx]}`;
+                            if (!boardRecords[slotId] && isWardVentFull(secKey, wardName)) {
+                                await recordSkippedSlotToSheet(slotId, secKey, c, wardName, shiftDateLabel);
+                            }
                         }
                     }
                 }
@@ -1048,21 +1065,26 @@
             renderAllGrids();
         }
 
-        // ตรวจสอบการเต็มแยกเฉพาะหมวด (sectionKey ใครหมวดมัน)
+        // ตรวจสอบการเต็มแยกเฉพาะหมวด (นับรวมช่องที่วอร์ดเต็มในเวรปัจจุบัน)
         function getActiveCycleForSection(sectionKey) {
             let curCycle = sectionCycles[sectionKey] || 1;
             const isVent = sectionKey.includes('vent');
             const totalSlots = isVent ? ventPattern.length : normalPattern.length;
+            const prefix = sectionKey.startsWith('male') ? 'อช' : 'อญ';
 
-            let filledCount = 0;
+            let blockedOrFilledCount = 0;
             for (let i = 0; i < totalSlots; i++) {
                 const slotId = `${sectionKey}-${i}-c${curCycle}`;
-                if (boardRecords[slotId]) {
-                    filledCount++;
+                const wardName = `${prefix}.${ventPattern[i]}`;
+                const isFilled = !!boardRecords[slotId];
+                const isFullInCurrentShift = isVent && isWardVentFull(sectionKey, wardName);
+
+                if (isFilled || isFullInCurrentShift) {
+                    blockedOrFilledCount++;
                 }
             }
 
-            if (filledCount >= totalSlots) {
+            if (blockedOrFilledCount >= totalSlots) {
                 curCycle += 1;
                 sectionCycles[sectionKey] = curCycle;
                 localStorage.setItem('er_section_cycles', JSON.stringify(sectionCycles));
